@@ -1,0 +1,937 @@
+# ---------------------------------------------------------------------------
+# Panda House Monitor
+# ESPHome firmware for the BIGTREETECH Panda Touch / K-Touch
+# (ESP32-S3R8, 8 MB PSRAM, 16 MB flash, 5" 800x480 RGB panel, GT911 touch)
+#
+# Sensors on the expansion I2C port (GPIO3 SCL / GPIO4 SDA):
+#   - BME680 (temperature, humidity, pressure, IAQ via Bosch BSEC2)
+#   - Soldered MQ-xxx gas sensor breakout, easyC/Qwiic version (I2C 0x30)
+#
+# Weather and house info come from Home Assistant. Change the entity ids in
+# the substitutions block below.
+# ---------------------------------------------------------------------------
+
+substitutions:
+  name: panda-house-monitor
+  friendly_name: House Monitor
+
+  # --- Home Assistant entities (edit these) ---
+  weather_entity: weather.forecast_home
+  outdoor_temp_entity: sensor.outdoor_temperature   # optional, falls back to weather temp
+  tile1_entity: light.living_room
+  tile1_name: Living room
+  tile2_entity: light.kitchen
+  tile2_name: Kitchen
+  tile3_entity: lock.front_door
+  tile3_name: Front door
+  tile4_entity: cover.garage_door
+  tile4_name: Garage
+
+  # --- BME680 ---
+  bme680_address: "0x77"   # 0x76 on Pimoroni/some clones; the boot log's I2C scan shows which
+
+  # --- Soldered MQ easyC breakout ---
+  mq_address: "0x30"       # DIP switches SW1-SW3 all off = 0x30
+  mq_model: MQ-135
+  # Curve for ppm = a * (Rs/R0)^b, and Rs/R0 in clean air.
+  # Datasheet curves (MQUnifiedsensor). MQ-135 = general air quality, shown as CO2-ish ppm.
+  #   MQ-2  LPG    a=574.25   b=-2.222   clean=9.83
+  #   MQ-7  CO     a=99.042   b=-1.518   clean=27.5
+  #   MQ-9  LPG    a=1000.5   b=-2.186   clean=9.6
+  #   MQ-135 CO2   a=110.47   b=-2.862   clean=3.6
+  mq_a: "110.47"
+  mq_b: "-2.862"
+  mq_clean_ratio: "3.6"
+  mq_gas_name: Air quality (CO2 eq.)
+
+esphome:
+  name: ${name}
+  friendly_name: ${friendly_name}
+  platformio_options:
+    board_build.flash_mode: dio
+  on_boot:
+    priority: -100
+    then:
+      - light.turn_on:
+          id: backlight
+          brightness: 70%
+
+esp32:
+  board: esp32-s3-devkitc-1
+  variant: esp32s3
+  flash_size: 16MB
+  framework:
+    type: esp-idf
+    sdkconfig_options:
+      CONFIG_ESP32S3_DATA_CACHE_64KB: y
+      CONFIG_SPIRAM_FETCH_INSTRUCTIONS: y
+      CONFIG_SPIRAM_RODATA: y
+
+psram:
+  mode: octal
+  speed: 80MHz
+
+logger:
+  level: INFO
+
+api:
+  encryption:
+    key: !secret api_key
+
+ota:
+  - platform: esphome
+    password: !secret ota_password
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  ap:
+    ssid: ${friendly_name} Setup
+
+captive_portal:
+
+time:
+  - platform: homeassistant
+    id: ha_time
+    on_time_sync:
+      - script.execute: refresh_clock
+    on_time:
+      - seconds: 0
+        then:
+          - script.execute: refresh_clock
+
+# ---------------------------------------------------------------------------
+# Buses
+# ---------------------------------------------------------------------------
+i2c:
+  - id: bus_touch          # internal, GT911 only
+    sda: GPIO2
+    scl: GPIO1
+    frequency: 400kHz
+  - id: bus_ext            # expansion port: BME680 + MQ breakout
+    sda: GPIO4
+    scl: GPIO3
+    frequency: 100kHz
+    scan: true
+
+# ---------------------------------------------------------------------------
+# Display, touch, backlight
+# ---------------------------------------------------------------------------
+output:
+  - platform: ledc
+    id: backlight_pwm
+    pin: GPIO21
+    frequency: 30kHz
+
+light:
+  - platform: monochromatic
+    id: backlight
+    name: Backlight
+    output: backlight_pwm
+    restore_mode: ALWAYS_ON
+    default_transition_length: 400ms
+    icon: mdi:brightness-6
+
+display:
+  - platform: mipi_rgb
+    id: panel
+    model: RPI
+    dimensions:
+      width: 800
+      height: 480
+    color_order: RGB
+    pclk_frequency: 14MHz
+    pclk_inverted: true
+    hsync_pulse_width: 4
+    hsync_back_porch: 8
+    hsync_front_porch: 8
+    vsync_pulse_width: 4
+    vsync_back_porch: 16
+    vsync_front_porch: 16
+    de_pin: GPIO38
+    pclk_pin: GPIO5
+    reset_pin: GPIO46
+    data_pins:
+      red: [GPIO17, GPIO18, GPIO48, GPIO47, GPIO39]
+      green: [GPIO11, GPIO12, GPIO13, GPIO14, GPIO15, GPIO16]
+      blue: [GPIO6, GPIO7, GPIO8, GPIO9, GPIO10]
+    update_interval: never
+    auto_clear_enabled: false
+
+touchscreen:
+  - platform: gt911
+    id: touch
+    i2c_id: bus_touch
+    reset_pin: GPIO41
+    interrupt_pin: GPIO40
+    on_release:
+      # Wake the screen on any touch after it dimmed
+      - if:
+          condition: lvgl.is_paused
+          then:
+            - lvgl.resume:
+            - lvgl.widget.redraw:
+            - light.turn_on:
+                id: backlight
+                brightness: 70%
+
+# ---------------------------------------------------------------------------
+# Local sensors
+# ---------------------------------------------------------------------------
+bme68x_bsec2_i2c:
+  id: bme
+  i2c_id: bus_ext
+  address: ${bme680_address}
+  model: bme680
+  operating_age: 28d
+  sample_rate: LP
+  supply_voltage: 3.3V
+  state_save_interval: 6h
+
+i2c_device:
+  - id: mq_dev
+    i2c_id: bus_ext
+    address: ${mq_address}
+
+globals:
+  # Sensor resistance in clean air, in kOhm. Set by the "Calibrate gas sensor"
+  # button after the sensor has warmed up for a day in fresh air.
+  - id: mq_r0
+    type: float
+    restore_value: true
+    initial_value: "10.0"
+
+sensor:
+  - platform: bme68x_bsec2
+    bme68x_bsec2_id: bme
+    temperature:
+      id: in_temp
+      name: Temperature
+      filters:
+        - offset: -1.5    # self-heating of the board; tune against a reference thermometer
+      on_value:
+        - lvgl.label.update:
+            id: lbl_in_temp
+            text: !lambda 'return str_sprintf("%.1f°", x);'
+    humidity:
+      id: in_hum
+      name: Humidity
+      on_value:
+        - lvgl.label.update:
+            id: lbl_in_hum
+            text: !lambda 'return str_sprintf("%.0f%%", x);'
+    pressure:
+      id: in_press
+      name: Pressure
+      on_value:
+        - lvgl.label.update:
+            id: lbl_in_press
+            text: !lambda 'return str_sprintf("%.0f hPa", x);'
+    iaq:
+      id: iaq
+      name: IAQ
+      on_value:
+        - script.execute: refresh_iaq
+    co2_equivalent:
+      id: co2eq
+      name: CO2 equivalent
+      on_value:
+        - lvgl.arc.update:
+            id: arc_co2
+            value: !lambda 'return std::min(x, 3000.0f);'
+        - lvgl.label.update:
+            id: lbl_co2
+            text: !lambda 'return str_sprintf("%.0f", x);'
+    breath_voc_equivalent:
+      id: voc
+      name: Breath VOC equivalent
+      on_value:
+        - lvgl.arc.update:
+            id: arc_voc
+            value: !lambda 'return std::min(x * 10.0f, 1000.0f);'
+        - lvgl.label.update:
+            id: lbl_voc
+            text: !lambda 'return str_sprintf("%.2f", x);'
+
+  # --- Soldered MQ easyC: 2 bytes, little-endian, 10-bit ADC of a 5 V divider ---
+  - platform: template
+    id: mq_raw
+    name: ${mq_model} raw
+    entity_category: diagnostic
+    accuracy_decimals: 0
+    update_interval: 5s
+    lambda: |-
+      uint8_t buf[2];
+      if (id(mq_dev).read(buf, 2) != i2c::ERROR_OK) return NAN;
+      return (float) (buf[0] | (buf[1] << 8));
+    filters:
+      - sliding_window_moving_average:
+          window_size: 6
+          send_every: 6
+    on_value:
+      - component.update: mq_ratio
+
+  - platform: template
+    id: mq_ratio
+    name: ${mq_model} sensor ratio
+    entity_category: diagnostic
+    accuracy_decimals: 2
+    update_interval: never
+    lambda: |-
+      float adc = id(mq_raw).state;
+      if (isnan(adc) || adc < 1) return NAN;
+      float v = adc / 1024.0f * 5.0f;
+      float rs = (5.0f * 10.0f / v) - 10.0f;   // RL = 10k on the breakout
+      return rs / id(mq_r0);
+    on_value:
+      - component.update: mq_ppm
+
+  - platform: template
+    id: mq_ppm
+    name: ${mq_gas_name}
+    unit_of_measurement: ppm
+    accuracy_decimals: 0
+    update_interval: never
+    lambda: |-
+      float r = id(mq_ratio).state;
+      if (isnan(r) || r <= 0) return NAN;
+      return ${mq_a} * powf(r, ${mq_b});
+    on_value:
+      - lvgl.label.update:
+          id: lbl_gas
+          text: !lambda 'return str_sprintf("%.0f", x);'
+      - lvgl.label.update:
+          id: lbl_gas_air
+          text: !lambda 'return str_sprintf("%.0f ppm", x);'
+
+  - platform: wifi_signal
+    name: WiFi signal
+    update_interval: 60s
+
+  # --- From Home Assistant ---
+  - platform: homeassistant
+    id: wx_temp
+    entity_id: ${weather_entity}
+    attribute: temperature
+    on_value:
+      - lvgl.label.update:
+          id: lbl_wx_temp
+          text: !lambda 'return str_sprintf("%.0f°", x);'
+  - platform: homeassistant
+    id: wx_hum
+    entity_id: ${weather_entity}
+    attribute: humidity
+    on_value:
+      - lvgl.label.update:
+          id: lbl_wx_hum
+          text: !lambda 'return str_sprintf("%.0f%%", x);'
+  - platform: homeassistant
+    id: wx_wind
+    entity_id: ${weather_entity}
+    attribute: wind_speed
+    on_value:
+      - lvgl.label.update:
+          id: lbl_wx_wind
+          text: !lambda 'return str_sprintf("%.0f", x);'
+
+text_sensor:
+  - platform: bme68x_bsec2
+    bme68x_bsec2_id: bme
+    iaq_accuracy:
+      name: IAQ accuracy
+      on_value:
+        - lvgl.label.update:
+            id: lbl_iaq_acc
+            text: !lambda 'return "Calibration: " + x;'
+
+  - platform: homeassistant
+    id: wx_cond
+    entity_id: ${weather_entity}
+    on_value:
+      - lvgl.label.update:
+          id: lbl_wx_icon
+          text: !lambda |-
+            static const std::map<std::string, std::string> icons = {
+              {"clear-night", "\U000F0594"}, {"cloudy", "\U000F0590"},
+              {"fog", "\U000F0591"}, {"hail", "\U000F0592"},
+              {"lightning", "\U000F0593"}, {"lightning-rainy", "\U000F067E"},
+              {"partlycloudy", "\U000F0595"}, {"pouring", "\U000F0596"},
+              {"rainy", "\U000F0597"}, {"snowy", "\U000F0598"},
+              {"snowy-rainy", "\U000F067F"}, {"sunny", "\U000F0599"},
+              {"windy", "\U000F059D"}, {"windy-variant", "\U000F059E"}};
+            auto it = icons.find(x);
+            return it != icons.end() ? it->second : std::string("\U000F05D6");
+      - lvgl.label.update:
+          id: lbl_wx_cond
+          text: !lambda |-
+            std::string s = x == "partlycloudy" ? "partly cloudy" : x;
+            for (auto &c : s) if (c == '-') c = ' ';
+            if (!s.empty()) s[0] = toupper(s[0]);
+            return s;
+
+  - platform: homeassistant
+    id: tile1_state
+    entity_id: ${tile1_entity}
+    on_value:
+      - lvgl.widget.update:
+          id: btn_tile1
+          state:
+            checked: !lambda 'return x == "on";'
+  - platform: homeassistant
+    id: tile2_state
+    entity_id: ${tile2_entity}
+    on_value:
+      - lvgl.widget.update:
+          id: btn_tile2
+          state:
+            checked: !lambda 'return x == "on";'
+  - platform: homeassistant
+    id: tile3_state
+    entity_id: ${tile3_entity}
+    on_value:
+      - lvgl.label.update:
+          id: lbl_tile3_state
+          text: !lambda 'return x == "locked" ? std::string("Locked") : x == "unlocked" ? std::string("Unlocked") : x;'
+  - platform: homeassistant
+    id: tile4_state
+    entity_id: ${tile4_entity}
+    on_value:
+      - lvgl.label.update:
+          id: lbl_tile4_state
+          text: !lambda |-
+            std::string s = x;
+            if (!s.empty()) s[0] = toupper(s[0]);
+            return s;
+
+button:
+  - platform: template
+    name: Calibrate gas sensor (fresh air)
+    entity_category: config
+    on_press:
+      - lambda: |-
+          float adc = id(mq_raw).state;
+          if (isnan(adc) || adc < 1) return;
+          float v = adc / 1024.0f * 5.0f;
+          float rs = (5.0f * 10.0f / v) - 10.0f;
+          id(mq_r0) = rs / ${mq_clean_ratio};
+          ESP_LOGI("mq", "New R0 = %.2f kOhm", id(mq_r0));
+  - platform: restart
+    name: Restart
+
+script:
+  - id: refresh_clock
+    then:
+      - lvgl.label.update:
+          id: lbl_time
+          text: !lambda 'return id(ha_time).now().strftime("%H:%M");'
+      - lvgl.label.update:
+          id: lbl_date
+          text: !lambda 'return id(ha_time).now().strftime("%A, %B %-d");'
+  - id: refresh_iaq
+    then:
+      - lvgl.arc.update:
+          id: arc_iaq
+          value: !lambda 'return std::min(id(iaq).state, 300.0f);'
+      - lvgl.label.update:
+          id: lbl_iaq
+          text: !lambda 'return str_sprintf("%.0f", id(iaq).state);'
+      - lvgl.label.update:
+          id: lbl_iaq_big
+          text: !lambda 'return str_sprintf("%.0f", id(iaq).state);'
+      - lvgl.label.update:
+          id: lbl_iaq_word
+          text: !lambda |-
+            float v = id(iaq).state;
+            if (v <= 50) return std::string("Excellent");
+            if (v <= 100) return std::string("Good");
+            if (v <= 150) return std::string("Fair");
+            if (v <= 200) return std::string("Poor");
+            if (v <= 300) return std::string("Bad");
+            return std::string("Very bad");
+      - lvgl.widget.update:
+          id: chip_iaq
+          bg_color: !lambda |-
+            float v = id(iaq).state;
+            if (v <= 50) return lv_color_hex(0x2BB673);
+            if (v <= 100) return lv_color_hex(0x7BC043);
+            if (v <= 150) return lv_color_hex(0xF2B134);
+            if (v <= 200) return lv_color_hex(0xF26B38);
+            return lv_color_hex(0xE0344B);
+
+# ---------------------------------------------------------------------------
+# Fonts and colours
+# ---------------------------------------------------------------------------
+color:
+  - id: c_bg
+    hex: "0B0F17"
+  - id: c_card
+    hex: "161C28"
+  - id: c_card_hi
+    hex: "202838"
+  - id: c_text
+    hex: "E8ECF3"
+  - id: c_muted
+    hex: "8A93A6"
+  - id: c_accent
+    hex: "5AA9FF"
+  - id: c_warm
+    hex: "FFB547"
+  - id: c_green
+    hex: "2BB673"
+
+font:
+  - file: "gfonts://Inter@300"
+    id: f_clock
+    size: 112
+    glyphs: "0123456789:"
+  - file: "gfonts://Inter@600"
+    id: f_big
+    size: 56
+    glyphs: "0123456789.-°% "
+  - file: "gfonts://Inter@600"
+    id: f_title
+    size: 28
+  - file: "gfonts://Inter@400"
+    id: f_body
+    size: 20
+  - file: "gfonts://Inter@400"
+    id: f_small
+    size: 16
+  - file:
+      type: web
+      url: https://raw.githubusercontent.com/Templarian/MaterialDesign-Webfont/master/fonts/materialdesignicons-webfont.ttf
+    id: f_icon_lg
+    size: 80
+    bpp: 4
+    glyphs: [
+      "\U000F0594", "\U000F0590", "\U000F0591", "\U000F0592", "\U000F0593",
+      "\U000F067E", "\U000F0595", "\U000F0596", "\U000F0597", "\U000F0598",
+      "\U000F067F", "\U000F0599", "\U000F059D", "\U000F059E", "\U000F05D6",
+    ]
+  - file:
+      type: web
+      url: https://raw.githubusercontent.com/Templarian/MaterialDesign-Webfont/master/fonts/materialdesignicons-webfont.ttf
+    id: f_icon
+    size: 30
+    bpp: 4
+    glyphs: [
+      "\U000F050F", # thermometer
+      "\U000F058E", # water-percent
+      "\U000F029A", # gauge
+      "\U000F0D43", # air-filter
+      "\U000F02DC", # home
+      "\U000F0335", # lightbulb
+      "\U000F033E", # lock
+      "\U000F06D9", # garage
+      "\U000F07E4", # molecule-co2
+      "\U000F0392", # smoke-detector
+      "\U000F032A", # leaf
+      "\U000F059D", # weather-windy
+      "\U000F056E", # view-dashboard
+    ]
+
+# ---------------------------------------------------------------------------
+# UI
+# ---------------------------------------------------------------------------
+lvgl:
+  displays: [panel]
+  touchscreens: [touch]
+  buffer_size: 25%
+  log_level: WARN
+  bg_color: c_bg
+  text_color: c_text
+  text_font: f_body
+  on_idle:
+    - timeout: 120s
+      then:
+        - light.turn_on:
+            id: backlight
+            brightness: 25%
+    - timeout: 600s
+      then:
+        - light.turn_off: backlight
+        - lvgl.pause:
+
+  style_definitions:
+    - id: card
+      bg_color: c_card
+      bg_opa: COVER
+      radius: 20
+      border_width: 0
+      pad_all: 20
+      shadow_width: 0
+    - id: muted
+      text_color: c_muted
+      text_font: f_small
+    - id: icon
+      text_font: f_icon
+    - id: nav_btn
+      bg_opa: TRANSP
+      border_width: 0
+      shadow_width: 0
+      radius: 14
+      text_color: c_muted
+    - id: tile
+      bg_color: c_card
+      bg_opa: COVER
+      radius: 20
+      border_width: 0
+      shadow_width: 0
+      pad_all: 18
+
+  # Bottom navigation, always on top
+  top_layer:
+    widgets:
+      - obj:
+          align: BOTTOM_MID
+          y: -10
+          width: 360
+          height: 60
+          radius: 30
+          bg_color: c_card_hi
+          border_width: 0
+          pad_all: 6
+          layout:
+            type: FLEX
+            flex_flow: ROW
+            flex_align_main: SPACE_EVENLY
+            flex_align_cross: CENTER
+          widgets:
+            - button:
+                styles: nav_btn
+                width: 100
+                height: 48
+                on_click:
+                  - lvgl.page.show: { id: page_home, animation: FADE_IN, time: 200ms }
+                widgets:
+                  - label: { align: CENTER, text_font: f_icon, text: "\U000F056E" }
+            - button:
+                styles: nav_btn
+                width: 100
+                height: 48
+                on_click:
+                  - lvgl.page.show: { id: page_air, animation: FADE_IN, time: 200ms }
+                widgets:
+                  - label: { align: CENTER, text_font: f_icon, text: "\U000F0D43" }
+            - button:
+                styles: nav_btn
+                width: 100
+                height: 48
+                on_click:
+                  - lvgl.page.show: { id: page_house, animation: FADE_IN, time: 200ms }
+                widgets:
+                  - label: { align: CENTER, text_font: f_icon, text: "\U000F02DC" }
+
+  pages:
+    # ------------------------------------------------------------- HOME ----
+    - id: page_home
+      bg_color: c_bg
+      widgets:
+        # Clock
+        - label:
+            id: lbl_time
+            x: 28
+            y: 14
+            text_font: f_clock
+            text: "--:--"
+        - label:
+            id: lbl_date
+            x: 34
+            y: 140
+            text_font: f_body
+            text_color: c_muted
+            text: ""
+
+        # Weather card
+        - obj:
+            styles: card
+            x: 20
+            y: 186
+            width: 370
+            height: 200
+            scrollable: false
+            widgets:
+              - label:
+                  id: lbl_wx_icon
+                  align: TOP_LEFT
+                  text_font: f_icon_lg
+                  text_color: c_warm
+                  text: "\U000F0595"
+              - label:
+                  id: lbl_wx_temp
+                  align: TOP_RIGHT
+                  text_font: f_big
+                  text: "--°"
+              - label:
+                  id: lbl_wx_cond
+                  align: TOP_RIGHT
+                  y: 66
+                  text_color: c_muted
+                  text: "Outside"
+              - obj:
+                  align: BOTTOM_LEFT
+                  width: 330
+                  height: 40
+                  bg_opa: TRANSP
+                  border_width: 0
+                  pad_all: 0
+                  layout:
+                    type: FLEX
+                    flex_flow: ROW
+                    flex_align_cross: CENTER
+                    pad_column: 8
+                  widgets:
+                    - label: { styles: icon, text_color: c_accent, text: "\U000F058E" }
+                    - label: { id: lbl_wx_hum, text: "--%" }
+                    - obj: { width: 24, height: 1, bg_opa: TRANSP, border_width: 0 }
+                    - label: { styles: icon, text_color: c_accent, text: "\U000F059D" }
+                    - label: { id: lbl_wx_wind, text: "--" }
+
+        # Indoor card
+        - obj:
+            styles: card
+            x: 410
+            y: 20
+            width: 370
+            height: 230
+            scrollable: false
+            widgets:
+              - label:
+                  align: TOP_LEFT
+                  styles: muted
+                  text: "INDOORS"
+              - label:
+                  id: lbl_in_temp
+                  align: TOP_LEFT
+                  y: 26
+                  text_font: f_big
+                  text: "--°"
+              - obj:
+                  id: chip_iaq
+                  align: TOP_RIGHT
+                  width: SIZE_CONTENT
+                  height: SIZE_CONTENT
+                  radius: 14
+                  bg_color: c_green
+                  border_width: 0
+                  pad_left: 14
+                  pad_right: 14
+                  pad_top: 6
+                  pad_bottom: 6
+                  widgets:
+                    - label: { id: lbl_iaq_word, text_color: 0x0B0F17, text: "Warming up" }
+              - obj:
+                  align: BOTTOM_LEFT
+                  width: 330
+                  height: 40
+                  bg_opa: TRANSP
+                  border_width: 0
+                  pad_all: 0
+                  layout:
+                    type: FLEX
+                    flex_flow: ROW
+                    flex_align_cross: CENTER
+                    pad_column: 8
+                  widgets:
+                    - label: { styles: icon, text_color: c_accent, text: "\U000F058E" }
+                    - label: { id: lbl_in_hum, text: "--%" }
+                    - obj: { width: 16, height: 1, bg_opa: TRANSP, border_width: 0 }
+                    - label: { styles: icon, text_color: c_accent, text: "\U000F029A" }
+                    - label: { id: lbl_in_press, text: "-- hPa" }
+
+        # Air summary card
+        - obj:
+            styles: card
+            x: 410
+            y: 266
+            width: 370
+            height: 120
+            scrollable: false
+            widgets:
+              - label: { align: TOP_LEFT, styles: muted, text: "AIR QUALITY (IAQ)" }
+              - label:
+                  id: lbl_iaq_big
+                  align: BOTTOM_LEFT
+                  text_font: f_big
+                  text: "--"
+              - label: { align: TOP_RIGHT, styles: muted, text: "${mq_model}" }
+              - label:
+                  id: lbl_gas
+                  align: BOTTOM_RIGHT
+                  x: -44
+                  text_font: f_big
+                  text: "--"
+              - label: { align: BOTTOM_RIGHT, y: -10, styles: muted, text: "ppm" }
+
+    # -------------------------------------------------------------- AIR ----
+    - id: page_air
+      bg_color: c_bg
+      widgets:
+        - label: { x: 28, y: 20, text_font: f_title, text: "Air quality" }
+        - label: { id: lbl_iaq_acc, x: 30, y: 58, styles: muted, text: "Calibration: warming up" }
+
+        - obj:
+            styles: card
+            x: 20
+            y: 96
+            width: 240
+            height: 280
+            scrollable: false
+            widgets:
+              - label: { align: TOP_MID, styles: muted, text: "IAQ" }
+              - arc:
+                  id: arc_iaq
+                  align: CENTER
+                  y: 10
+                  width: 180
+                  height: 180
+                  min_value: 0
+                  max_value: 300
+                  value: 0
+                  adjustable: false
+                  arc_width: 16
+                  arc_color: c_card_hi
+                  indicator:
+                    arc_width: 16
+                    arc_color: c_green
+                  knob:
+                    bg_opa: TRANSP
+              - label: { id: lbl_iaq, align: CENTER, y: 10, text_font: f_big, text: "--" }
+
+        - obj:
+            styles: card
+            x: 280
+            y: 96
+            width: 240
+            height: 280
+            scrollable: false
+            widgets:
+              - label: { align: TOP_MID, styles: muted, text: "CO2 eq. (ppm)" }
+              - arc:
+                  id: arc_co2
+                  align: CENTER
+                  y: 10
+                  width: 180
+                  height: 180
+                  min_value: 400
+                  max_value: 3000
+                  value: 400
+                  adjustable: false
+                  arc_width: 16
+                  arc_color: c_card_hi
+                  indicator:
+                    arc_width: 16
+                    arc_color: c_accent
+                  knob:
+                    bg_opa: TRANSP
+              - label: { id: lbl_co2, align: CENTER, y: 10, text_font: f_title, text: "--" }
+
+        - obj:
+            styles: card
+            x: 540
+            y: 96
+            width: 240
+            height: 280
+            scrollable: false
+            widgets:
+              - label: { align: TOP_MID, styles: muted, text: "VOC (ppm)" }
+              - arc:
+                  id: arc_voc
+                  align: CENTER
+                  y: -10
+                  width: 150
+                  height: 150
+                  min_value: 0
+                  max_value: 1000
+                  value: 0
+                  adjustable: false
+                  arc_width: 14
+                  arc_color: c_card_hi
+                  indicator:
+                    arc_width: 14
+                    arc_color: c_warm
+                  knob:
+                    bg_opa: TRANSP
+              - label: { id: lbl_voc, align: CENTER, y: -10, text_font: f_title, text: "--" }
+              - label: { align: BOTTOM_LEFT, styles: muted, text: "${mq_model}" }
+              - label: { id: lbl_gas_air, align: BOTTOM_RIGHT, text: "-- ppm" }
+
+    # ------------------------------------------------------------ HOUSE ----
+    - id: page_house
+      bg_color: c_bg
+      widgets:
+        - label: { x: 28, y: 20, text_font: f_title, text: "House" }
+        - obj:
+            x: 10
+            y: 70
+            width: 780
+            height: 320
+            bg_opa: TRANSP
+            border_width: 0
+            pad_all: 10
+            scrollable: false
+            layout:
+              type: GRID
+              grid_columns: [FR(1), FR(1)]
+              grid_rows: [FR(1), FR(1)]
+              pad_row: 16
+              pad_column: 16
+            widgets:
+              - button:
+                  id: btn_tile1
+                  styles: tile
+                  grid_cell_column_pos: 0
+                  grid_cell_row_pos: 0
+                  grid_cell_x_align: STRETCH
+                  grid_cell_y_align: STRETCH
+                  checkable: true
+                  checked:
+                    bg_color: 0x3A3220
+                  on_short_click:
+                    - homeassistant.action:
+                        action: homeassistant.toggle
+                        data:
+                          entity_id: ${tile1_entity}
+                  widgets:
+                    - label: { align: TOP_LEFT, text_font: f_icon, text_color: c_warm, text: "\U000F0335" }
+                    - label: { align: BOTTOM_LEFT, text_font: f_title, text: "${tile1_name}" }
+              - button:
+                  id: btn_tile2
+                  styles: tile
+                  grid_cell_column_pos: 1
+                  grid_cell_row_pos: 0
+                  grid_cell_x_align: STRETCH
+                  grid_cell_y_align: STRETCH
+                  checkable: true
+                  checked:
+                    bg_color: 0x3A3220
+                  on_short_click:
+                    - homeassistant.action:
+                        action: homeassistant.toggle
+                        data:
+                          entity_id: ${tile2_entity}
+                  widgets:
+                    - label: { align: TOP_LEFT, text_font: f_icon, text_color: c_warm, text: "\U000F0335" }
+                    - label: { align: BOTTOM_LEFT, text_font: f_title, text: "${tile2_name}" }
+              - obj:
+                  styles: tile
+                  grid_cell_column_pos: 0
+                  grid_cell_row_pos: 1
+                  grid_cell_x_align: STRETCH
+                  grid_cell_y_align: STRETCH
+                  scrollable: false
+                  widgets:
+                    - label: { align: TOP_LEFT, text_font: f_icon, text_color: c_accent, text: "\U000F033E" }
+                    - label: { id: lbl_tile3_state, align: TOP_RIGHT, styles: muted, text: "--" }
+                    - label: { align: BOTTOM_LEFT, text_font: f_title, text: "${tile3_name}" }
+              - obj:
+                  styles: tile
+                  grid_cell_column_pos: 1
+                  grid_cell_row_pos: 1
+                  grid_cell_x_align: STRETCH
+                  grid_cell_y_align: STRETCH
+                  scrollable: false
+                  widgets:
+                    - label: { align: TOP_LEFT, text_font: f_icon, text_color: c_accent, text: "\U000F06D9" }
+                    - label: { id: lbl_tile4_state, align: TOP_RIGHT, styles: muted, text: "--" }
+                    - label: { align: BOTTOM_LEFT, text_font: f_title, text: "${tile4_name}" }
